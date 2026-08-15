@@ -38,174 +38,130 @@ def detect_language(text):
     except LangDetectException:
         return 'unknown'
 
-def parse_apple_url(url: str) -> tuple[str, str, str]:
-    """解析 Apple Store URL"""
+def parse_apple_url(url: str) -> tuple[str, str]:
+    """解析 Apple Store URL，取得國家代碼與 App ID"""
     try:
         # 解碼 URL
         decoded_url = urllib.parse.unquote(url)
-        
+
         # 使用更精確的正則表達式
         pattern = r'apps\.apple\.com/(\w+)/app/[^/]+/id(\d+)'
         match = re.search(pattern, decoded_url)
-        
+
         if not match:
             raise ValueError(f"Invalid Apple Store URL format: {url}")
-            
+
         country_code = match.group(1)
         app_id = match.group(2)
-        
-        # 從 URL 提取 app_name 或使用默認值
-        app_name = 'testritegroup'
-        
-        return country_code, app_name, app_id
+
+        return country_code, app_id
     except Exception as e:
         print(f"Error parsing Apple Store URL: {str(e)}")
         raise
 
-def get_token(country: str, app_name: str, app_id: str) -> Optional[str]:
-    """獲取 Apple Store API 的 token"""
-    try:
-        response = requests.get(
-            f'https://apps.apple.com/{country}/app/{app_name}/id{app_id}',
-            headers={'User-Agent': random.choice(user_agents)}
-        )
+def fetch_apple_reviews_page(country: str, app_id: str, page: int) -> list:
+    """透過 iTunes RSS Feed 取得單頁 App Store 評論"""
+    url = (f"https://itunes.apple.com/{country}/rss/customerreviews/"
+           f"page={page}/id={app_id}/sortBy=mostRecent/json")
 
-        if response.status_code != 200:
-            print(f"GET request failed. Response: {response.status_code} {response.reason}")
-            return None
+    retry_count = 0
+    MAX_RETRIES = 3
+    BASE_DELAY_SECS = 5
 
-        tags = response.text.splitlines()
-        token = None
-        for tag in tags:
-            if re.match(r"<meta.+web-experience-app/config/environment", tag):
-                token_match = re.search(r"token%22%3A%22(.+?)%22", tag)
-                if token_match:
-                    token = token_match.group(1)
-                    break
+    while retry_count < MAX_RETRIES:
+        try:
+            response = requests.get(
+                url,
+                headers={'User-Agent': random.choice(user_agents)},
+                timeout=30
+            )
 
-        if not token:
-            print("無法找到 token")
-            return None
-
-        return token
-    except Exception as e:
-        print(f"Error getting token: {str(e)}")
-        return None
-
-def fetch_apple_reviews(country: str, app_name: str, app_id: str, token: str, offset: str = '1') -> tuple[list, Optional[str], int]:
-    """獲取 App Store 評論"""
-    try:
-        landing_url = f'https://apps.apple.com/{country}/app/{app_name}/id{app_id}'
-        request_url = f'https://amp-api.apps.apple.com/v1/catalog/{country}/apps/{app_id}/reviews'
-
-        headers = {
-            'Accept': 'application/json',
-            'Authorization': f'bearer {token}',
-            'Connection': 'keep-alive',
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'Origin': 'https://apps.apple.com',
-            'Referer': landing_url,
-            'User-Agent': random.choice(user_agents)
-        }
-
-        params = (
-            ('l', 'zh-TW'),
-            ('offset', str(offset)),
-            ('limit', '20'),
-            ('platform', 'web'),
-            ('additionalPlatforms', 'appletv,ipad,iphone,mac')
-        )
-
-        retry_count = 0
-        MAX_RETRIES = 5
-        BASE_DELAY_SECS = 10
-
-        while retry_count < MAX_RETRIES:
-            response = requests.get(request_url, headers=headers, params=params)
-            
             if response.status_code == 200:
-                result = response.json()
-                reviews = result.get('data', [])
-                
-                next_offset = None
-                if 'next' in result and result['next']:
-                    next_match = re.search(r"^.+offset=([0-9]+).*$", result['next'])
-                    if next_match:
-                        next_offset = next_match.group(1)
-                
-                return reviews, next_offset, response.status_code
-                
+                data = response.json()
+                entries = data.get('feed', {}).get('entry', [])
+                # RSS Feed 內若無評分欄位代表非評論項目，需濾除
+                return [entry for entry in entries if 'im:rating' in entry]
+
             elif response.status_code == 429:
                 retry_count += 1
                 backoff_time = BASE_DELAY_SECS * retry_count
                 print(f"達到請求限制! 重試 ({retry_count}/{MAX_RETRIES}) 等待 {backoff_time} 秒...")
                 time.sleep(backoff_time)
                 continue
-                
-            else:
-                print(f"請求失敗. 回應: {response.status_code} {response.reason}")
-                return [], None, response.status_code
 
-        return [], None, 429
-    except Exception as e:
-        print(f"Error fetching Apple reviews: {str(e)}")
-        return [], None, 500
+            else:
+                print(f"無法從第 {page} 頁抓取資料：狀態碼 {response.status_code}")
+                return []
+
+        except requests.exceptions.RequestException as e:
+            retry_count += 1
+            print(f"請求異常: {str(e)}, 重試 {retry_count}/{MAX_RETRIES}")
+            if retry_count == MAX_RETRIES:
+                return []
+            time.sleep(BASE_DELAY_SECS)
+            continue
+
+    return []
 
 def fetch_ios_reviews(url: str) -> List[dict]:
     try:
         print(f"Starting iOS review fetch for URL: {url}")
-        country_code, app_name, app_id = parse_apple_url(url)
-        
-        print(f"Getting token for {country_code}/{app_name}/{app_id}")
-        token = get_token(country_code, app_name, app_id)
-        if not token:
-            print("Failed to get token")
-            return []
-        
-        print("Successfully got token")
+        country_code, app_id = parse_apple_url(url)
+
         all_reviews = []
-        offset = '1'
-        REVIEWS_PER_PLATFORM = 150  # 修改：每個平台抓取 150 則評論
-        
-        while offset and len(all_reviews) < REVIEWS_PER_PLATFORM:
-            print(f"Fetching reviews with offset: {offset}")
-            reviews, next_offset, status_code = fetch_apple_reviews(
-                country_code, app_name, app_id, token, offset
-            )
-            
-            if status_code != 200:
-                print(f"Received non-200 status code: {status_code}")
-                break
-                
-            processed_reviews = [{
-                'date': datetime.strptime(review.get('attributes', {}).get('date', ''), '%Y-%m-%dT%H:%M:%SZ').strftime('%Y-%m-%d'),
-                'username': review.get('attributes', {}).get('userName', ''),
-                'review': review.get('attributes', {}).get('review', ''),
-                'rating': review.get('attributes', {}).get('rating', 0),
-                'platform': 'iOS',
-                'developerResponse': review.get('attributes', {}).get('developerResponse', {}).get('body', ''),
-                'language': detect_language(review.get('attributes', {}).get('review', ''))
-            } for review in reviews]
-            
-            remaining_slots = REVIEWS_PER_PLATFORM - len(all_reviews)
-            processed_reviews = processed_reviews[:remaining_slots]
-            
-            print(f"Processed {len(processed_reviews)} reviews")
-            all_reviews.extend(processed_reviews)
-            
+        REVIEWS_PER_PLATFORM = 150  # 每個平台抓取 150 則評論
+        MAX_PAGES = 10  # App Store RSS Feed 最多提供約 10 頁評論
+
+        for page in range(1, MAX_PAGES + 1):
             if len(all_reviews) >= REVIEWS_PER_PLATFORM:
                 break
-                
-            offset = next_offset
+
+            print(f"Fetching reviews page: {page}")
+            entries = fetch_apple_reviews_page(country_code, app_id, page)
+
+            if not entries:
+                print(f"No more reviews found at page {page}, stopping")
+                break
+
+            for entry in entries:
+                updated_label = entry.get('updated', {}).get('label')
+                if not updated_label:
+                    continue
+                try:
+                    review_date = datetime.strptime(
+                        updated_label, '%Y-%m-%dT%H:%M:%S%z'
+                    ).strftime('%Y-%m-%d')
+                except ValueError:
+                    continue
+
+                review_text = entry.get('content', {}).get('label', '')
+                all_reviews.append({
+                    'date': review_date,
+                    'username': entry.get('author', {}).get('name', {}).get('label', ''),
+                    'review': review_text,
+                    'rating': int(entry.get('im:rating', {}).get('label', 0) or 0),
+                    'platform': 'iOS',
+                    'developerResponse': '',
+                    'language': detect_language(review_text)
+                })
+
+                if len(all_reviews) >= REVIEWS_PER_PLATFORM:
+                    break
+
+            print(f"Total collected so far: {len(all_reviews)}")
+
+            if len(all_reviews) >= REVIEWS_PER_PLATFORM:
+                break
+
             time.sleep(0.5)
-            
+
         print(f"Total iOS reviews collected: {len(all_reviews)}")
-        
+
         # 按日期排序（從新到舊）
         all_reviews.sort(key=lambda x: x['date'], reverse=True)
-        
+
         return all_reviews[:REVIEWS_PER_PLATFORM]
-            
+
     except Exception as e:
         print(f"Error fetching iOS reviews: {str(e)}")
         import traceback
