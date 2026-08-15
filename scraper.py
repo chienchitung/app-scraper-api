@@ -6,16 +6,9 @@ import emoji
 from langdetect import detect, LangDetectException
 import requests
 import json
-import random
 import time
 from tqdm import tqdm
 import urllib.parse
-
-# 定義 User-Agents
-user_agents = [
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-]
 
 def detect_language(text):
     if not text or not isinstance(text, str):
@@ -59,47 +52,23 @@ def parse_apple_url(url: str) -> tuple[str, str]:
         print(f"Error parsing Apple Store URL: {str(e)}")
         raise
 
-def fetch_apple_reviews_page(country: str, app_id: str, page: int) -> list:
-    """透過 iTunes RSS Feed 取得單頁 App Store 評論"""
+def fetch_apple_reviews_page(country: str, app_id: str, page_num: int) -> list:
+    """透過 iTunes RSS Feed 取得單頁 App Store 評論的原始 entry 列表"""
     url = (f"https://itunes.apple.com/{country}/rss/customerreviews/"
-           f"page={page}/id={app_id}/sortBy=mostRecent/json")
+           f"page={page_num}/id={app_id}/sortBy=mostRecent/json")
 
-    retry_count = 0
-    MAX_RETRIES = 3
-    BASE_DELAY_SECS = 5
+    try:
+        response = requests.get(url)
 
-    while retry_count < MAX_RETRIES:
-        try:
-            response = requests.get(
-                url,
-                headers={'User-Agent': random.choice(user_agents)},
-                timeout=30
-            )
+        if response.status_code == 200:
+            data = response.json()
+            if 'feed' in data and 'entry' in data['feed']:
+                return data['feed']['entry']
+        else:
+            print(f"無法從第 {page_num} 頁抓取資料：狀態碼 {response.status_code}")
 
-            if response.status_code == 200:
-                data = response.json()
-                entries = data.get('feed', {}).get('entry', [])
-                # RSS Feed 內若無評分欄位代表非評論項目，需濾除
-                return [entry for entry in entries if 'im:rating' in entry]
-
-            elif response.status_code == 429:
-                retry_count += 1
-                backoff_time = BASE_DELAY_SECS * retry_count
-                print(f"達到請求限制! 重試 ({retry_count}/{MAX_RETRIES}) 等待 {backoff_time} 秒...")
-                time.sleep(backoff_time)
-                continue
-
-            else:
-                print(f"無法從第 {page} 頁抓取資料：狀態碼 {response.status_code}")
-                return []
-
-        except requests.exceptions.RequestException as e:
-            retry_count += 1
-            print(f"請求異常: {str(e)}, 重試 {retry_count}/{MAX_RETRIES}")
-            if retry_count == MAX_RETRIES:
-                return []
-            time.sleep(BASE_DELAY_SECS)
-            continue
+    except Exception as e:
+        print(f"抓取第 {page_num} 頁時發生錯誤：{e}")
 
     return []
 
@@ -110,50 +79,30 @@ def fetch_ios_reviews(url: str) -> List[dict]:
 
         all_reviews = []
         REVIEWS_PER_PLATFORM = 150  # 每個平台抓取 150 則評論
-        MAX_PAGES = 10  # App Store RSS Feed 最多提供約 10 頁評論
+        MAX_PAGES = 10  # RSS Feed 頁碼範圍 1 ~ 9
 
-        for page in range(1, MAX_PAGES + 1):
-            if len(all_reviews) >= REVIEWS_PER_PLATFORM:
-                break
-
-            print(f"Fetching reviews page: {page}")
-            entries = fetch_apple_reviews_page(country_code, app_id, page)
-
-            if not entries:
-                print(f"No more reviews found at page {page}, stopping")
-                break
+        for page_num in range(1, MAX_PAGES):
+            print(f"Fetching reviews page: {page_num}")
+            entries = fetch_apple_reviews_page(country_code, app_id, page_num)
 
             for entry in entries:
-                updated_label = entry.get('updated', {}).get('label')
-                if not updated_label:
-                    continue
                 try:
                     review_date = datetime.strptime(
-                        updated_label, '%Y-%m-%dT%H:%M:%S%z'
+                        entry['updated']['label'], '%Y-%m-%dT%H:%M:%S%z'
                     ).strftime('%Y-%m-%d')
-                except ValueError:
+                    review_text = entry['content']['label']
+                    all_reviews.append({
+                        'date': review_date,
+                        'username': entry['author']['name']['label'],
+                        'review': review_text,
+                        'rating': int(entry['im:rating']['label']),
+                        'platform': 'iOS',
+                        'developerResponse': '',
+                        'language': detect_language(review_text)
+                    })
+                except (KeyError, ValueError) as e:
+                    print(f"略過格式不正確的評論：{e}")
                     continue
-
-                review_text = entry.get('content', {}).get('label', '')
-                all_reviews.append({
-                    'date': review_date,
-                    'username': entry.get('author', {}).get('name', {}).get('label', ''),
-                    'review': review_text,
-                    'rating': int(entry.get('im:rating', {}).get('label', 0) or 0),
-                    'platform': 'iOS',
-                    'developerResponse': '',
-                    'language': detect_language(review_text)
-                })
-
-                if len(all_reviews) >= REVIEWS_PER_PLATFORM:
-                    break
-
-            print(f"Total collected so far: {len(all_reviews)}")
-
-            if len(all_reviews) >= REVIEWS_PER_PLATFORM:
-                break
-
-            time.sleep(0.5)
 
         print(f"Total iOS reviews collected: {len(all_reviews)}")
 
