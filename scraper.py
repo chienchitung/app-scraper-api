@@ -98,7 +98,8 @@ def fetch_ios_reviews(url: str) -> List[dict]:
                         'rating': int(entry['im:rating']['label']),
                         'platform': 'iOS',
                         'developerResponse': '',
-                        'language': detect_language(review_text)
+                        'language': detect_language(review_text),
+                        'appVersion': entry.get('im:version', {}).get('label', '')
                     })
                 except (KeyError, ValueError) as e:
                     print(f"略過格式不正確的評論：{e}")
@@ -166,7 +167,8 @@ def fetch_android_reviews(url: str) -> List[dict]:
                 'rating': review['score'],
                 'platform': 'Android',
                 'developerResponse': review.get('replyContent', ''),
-                'language': detect_language(review['content'])
+                'language': detect_language(review['content']),
+                'appVersion': review.get('appVersion', '')
             })
         
         # 按日期排序（從新到舊）
