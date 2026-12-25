@@ -1,9 +1,11 @@
 from fastapi import FastAPI, HTTPException, Security, Depends
 from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from scraper import fetch_ios_reviews, fetch_android_reviews
 import os
+import asyncio
 from typing import Optional
 from datetime import datetime
 
@@ -51,18 +53,20 @@ async def scrape_reviews(
 ):
     try:
         print(f"Received request: {request}")
-        ios_reviews = []
-        android_reviews = []
 
+        tasks = {}
         if request.appleStore:
             print(f"Fetching iOS reviews from: {request.appleStore}")
-            ios_reviews = fetch_ios_reviews(request.appleStore)
-            print(f"Found {len(ios_reviews)} iOS reviews")
-        
+            tasks['ios'] = run_in_threadpool(fetch_ios_reviews, request.appleStore)
         if request.googlePlay:
             print(f"Fetching Android reviews from: {request.googlePlay}")
-            android_reviews = fetch_android_reviews(request.googlePlay)
-            print(f"Found {len(android_reviews)} Android reviews")
+            tasks['android'] = run_in_threadpool(fetch_android_reviews, request.googlePlay)
+
+        results = dict(zip(tasks.keys(), await asyncio.gather(*tasks.values())))
+        ios_reviews = results.get('ios', [])
+        android_reviews = results.get('android', [])
+        print(f"Found {len(ios_reviews)} iOS reviews")
+        print(f"Found {len(android_reviews)} Android reviews")
 
         # 合併評論並按日期排序
         all_reviews = ios_reviews + android_reviews

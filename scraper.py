@@ -6,14 +6,12 @@ from google_play_scraper import reviews, Sort
 import emoji
 from langdetect import detect, LangDetectException
 import requests
-import json
-import time
-from tqdm import tqdm
 import urllib.parse
 
 SERPAPI_KEY = os.getenv('SERPAPI_KEY')
 SERPAPI_URL = 'https://serpapi.com/search.json'
 MAX_PAGES = 10  # 最大抓取頁數，也作為 total_page_count 缺失時的預設值
+_session = requests.Session()  # 重用連線，減少每次請求的 TLS/TCP 握手開銷
 
 def detect_language(text):
     if not text or not isinstance(text, str):
@@ -72,13 +70,18 @@ def fetch_apple_reviews_page(country: str, app_id: str, page_num: int) -> tuple:
     }
 
     try:
-        response = requests.get(SERPAPI_URL, params=params, timeout=30)
+        response = _session.get(SERPAPI_URL, params=params, timeout=30)
 
         if response.status_code != 200:
             print(f"第 {page_num} 頁請求失敗：狀態碼 {response.status_code}")
             return [], 0
 
         data = response.json()
+
+        if data.get('error'):
+            print(f"第 {page_num} 頁 SerpApi 回傳錯誤：{data['error']}")
+            return [], 0
+
         total_pages = data.get('search_information', {}).get('total_page_count', MAX_PAGES)
         return data.get('reviews', []), total_pages
 
@@ -97,6 +100,7 @@ def parse_apple_review_date(date_str: str) -> Optional[str]:
     try:
         return datetime.fromisoformat(date_str).strftime('%Y-%m-%d')
     except ValueError:
+        print(f"無法解析評論日期格式，略過該筆評論：{date_str!r}")
         return None
 
 def fetch_ios_reviews(url: str) -> List[dict]:
@@ -108,6 +112,9 @@ def fetch_ios_reviews(url: str) -> List[dict]:
         REVIEWS_PER_PLATFORM = 150  # 每個平台抓取 150 則評論
 
         for page_num in range(1, MAX_PAGES + 1):
+            if len(all_reviews) >= REVIEWS_PER_PLATFORM:
+                break
+
             print(f"Fetching reviews page: {page_num}")
             entries, total_pages = fetch_apple_reviews_page(country_code, app_id, page_num)
 
